@@ -4,7 +4,7 @@ export const config={
   vendorId:0x2E8A, productId:0x000A, interfaceNumber:1, configuration:1,
   endpoint:1, readSize:4096
 };
-export const K={poll:1,relay:2,baud:3,tx:4,measurements:129,rx:130,ack:131,error:132};
+export const K={poll:1,relay:2,baud:3,tx:4,connect:5,measurements:129,rx:130,ack:131,error:132,connected:133};
 const view=b=>new DataView(b.buffer,b.byteOffset,b.byteLength);
 const errors=['','FORMAT','CHANNEL','VALUE','UNSUPPORTED','BUSY','IO','TIMEOUT'];
 function channel(ch){if(!Number.isInteger(ch)||ch<1||ch>4)throw RangeError('Channel must be 1..4')}
@@ -62,21 +62,37 @@ function snapshot(bytes){
       vacc:d.getBigUint64(p+9,true),uart_rx_dropped:d.getUint32(p+17,true)};
   });
 }
+function maestroInterface(configuration){
+  const iface=configuration?.interfaces.find(i=>i.interfaceNumber===config.interfaceNumber);
+  const alt=iface?.alternates.find(a=>a.alternateSetting===0);
+  if(alt?.interfaceClass===255 && alt.interfaceSubclass===0 && alt.interfaceProtocol===0 &&
+     ['in','out'].every(dir=>alt.endpoints.some(e=>e.direction===dir &&
+       e.type==='bulk' && e.endpointNumber===config.endpoint && e.packetSize===64)))return iface;
+}
+
 export class USBMaestro{
-  static async connect(onRx){
+  static matches(dev){
+    return (config.vendorId===null||dev.vendorId===config.vendorId) &&
+      (config.productId===null||dev.productId===config.productId) &&
+      !!maestroInterface(dev.configurations?.find(c=>c.configurationValue===config.configuration));
+  }
+  static async authorized(preferred){
+    const devices=(await navigator.usb.getDevices()).filter(USBMaestro.matches);
+    if(devices.length===1)return devices[0];
+    const matches=devices.filter(d=>preferred && d.serialNumber===preferred);
+    return matches.length===1?matches[0]:null;
+  }
+  static async connect(onRx,authorizedDevice=null){
     const filter={classCode:255,subclassCode:0,protocolCode:0};
     if(config.vendorId!==null)filter.vendorId=config.vendorId;
     if(config.productId!==null)filter.productId=config.productId;
-    const dev=await navigator.usb.requestDevice({filters:[filter]});
+    const dev=authorizedDevice??await navigator.usb.requestDevice({filters:[filter]});
     try{
       await dev.open();
       if(dev.configuration?.configurationValue!==config.configuration)
         await dev.selectConfiguration(config.configuration);
-      const iface=dev.configuration.interfaces.find(i=>i.interfaceNumber===config.interfaceNumber);
-      const alt=iface?.alternates.find(a=>a.alternateSetting===0);
-      if(!alt||alt.interfaceClass!==255||alt.interfaceSubclass!==0||alt.interfaceProtocol!==0||
-          !['in','out'].every(dir=>alt.endpoints.some(e=>e.direction===dir&&
-            e.type==='bulk'&&e.endpointNumber===config.endpoint&&e.packetSize===64)))
+      const iface=maestroInterface(dev.configuration);
+      if(!iface)
         throw Error('Expected USBMaestro vendor interface with 64-byte EP1 IN and OUT');
       await dev.claimInterface(config.interfaceNumber);
       if(iface.alternate?.alternateSetting)await dev.selectAlternateInterface(config.interfaceNumber,0);
@@ -84,6 +100,7 @@ export class USBMaestro{
     }catch(e){if(dev.opened)await dev.close().catch(()=>{});throw e}
   }
   baseline=new Array(4);
+  sessionReady=false;firstPoll=null;
   pending=new Map();seq=0;closed=false;writes=Promise.resolve();
   constructor(dev,onRx=()=>{}){
     this.dev=dev;this.onRx=onRx;this.task=this.read();
@@ -114,7 +131,9 @@ export class USBMaestro{
     if(op===K.rx){
       channel(ch);
       if(id||!b.length)throw Error('Invalid UART RX frame');
-      this.onRx(ch,b);return;
+      // A new connection gets its UART history after the empty Connected reply.
+      // Ignore residual RX from a prior session before that boundary.
+      if(this.sessionReady)this.onRx(ch,b);return;
     }
     if(!id)throw Error('Invalid reply sequence');
     const req=this.pending.get(id);
@@ -127,6 +146,12 @@ export class USBMaestro{
       if(err.code===7)err.message+=': '+err.accepted+' bytes accepted, delivery uncertain';
       return req.finish(err);
     }
+    if(req.op===K.connect&&op===K.connected){
+      if(b.length!==0)throw Error('Expected empty Connected reply; update USBMaestro firmware');
+      // Set synchronously: RX frames may follow in the same USB transfer.
+      this.sessionReady=true;
+      return req.finish(null);
+    }
     if(req.op===K.poll&&op===K.measurements){
       const rows=snapshot(b);
       for(const row of rows){
@@ -138,17 +163,17 @@ export class USBMaestro{
       }
       return req.finish(null,rows);
     }
-    if(req.op===K.poll||op!==K.ack||b.length!==5||b[0]!==req.op||
+    if(req.op===K.poll||req.op===K.connect||op!==K.ack||b.length!==5||b[0]!==req.op||
         d.getUint32(1,true)!==req.expected)throw Error('Invalid USBMaestro acknowledgement');
     req.finish(null,req.expected);
   }
-  request(op,ch,payload,expected){
+  request(op,ch,payload,expected,timeoutMs=3000){
     if(this.closed)return Promise.reject(this.failure);
     if(this.pending.size>=32)return Promise.reject(Error('Too many commands'));
     do{this.seq=this.seq%65535+1}while(this.pending.has(this.seq));
     const id=this.seq,bytes=frame(op,ch,id,payload);
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>this.fail(Error('USB timeout. Outcome unknown. Reconnect to resync.')),3000);
+      const timer=setTimeout(()=>this.fail(Error('USB timeout. Outcome unknown. Reconnect to resync.')),timeoutMs);
       const finish=(e,v)=>{clearTimeout(timer);this.pending.delete(id);if(e)reject(e);else resolve(v)};
       this.pending.set(id,{op,ch,expected,finish});
       this.writes=this.writes.then(async()=>{
@@ -158,7 +183,16 @@ export class USBMaestro{
       }).catch(e=>this.fail(e));
     });
   }
-  poll(){return this.request(K.poll,0)}
+  poll(){
+    if(this.firstPoll)return this.firstPoll;
+    if(this.sessionReady)return this.request(K.poll,0);
+    // App starts polling once its RX callback and log views are installed.
+    // Allow time to drain the retained UART backlog before the first snapshot.
+    const startupTimeoutMs=30000;
+    return this.firstPoll=(this.request(K.connect,0,undefined,undefined,startupTimeoutMs)
+      .then(()=>this.request(K.poll,0,undefined,undefined,startupTimeoutMs))
+      .finally(()=>{this.firstPoll=null}));
+  }
   relay(ch,on){
     channel(ch);if(typeof on!=='boolean')throw TypeError('Expected boolean');
     return this.request(K.relay,ch,Uint8Array.of(Number(on)),Number(on)).then(Boolean);

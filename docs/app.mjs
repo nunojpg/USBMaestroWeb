@@ -1,16 +1,24 @@
 import {USBMaestro,averageWatts} from './USBMaestro.mjs';
 import {History,DAY} from './History.mjs';
+import {UartTerminal,TerminalTx,loadTerminals,installTerminalStyle} from './Terminal.mjs';
+// Keep the icon relative to the deployed app (including GitHub Pages subpaths).
+// Existing HTML can also declare <link rel="icon" href="./favicon.ico">.
+if(!document.querySelector('link[rel~="icon"]')){
+ const icon=document.createElement('link');
+ icon.rel='icon';icon.type='image/x-icon';
+ icon.href=new URL('./favicon.ico',import.meta.url).href;
+ document.head.append(icon);
+}
 const demo=new URLSearchParams(window.location?.search).has('demo');
 
 const $=s=>document.querySelector(s),icon=d=>'<svg viewBox="0 0 24 24"><path d="'+d+'"/></svg>',grid=$('#grid');
 let view=0,range=60,paused=false,t=0,latest=0;
-const channels=Array.from({length:4},(_,j)=>({j,on:null,metric:1,zoom:[0,1].map(()=>({span:120,end:null,drag:null})),history:new History(),summaryPlot:1,baud:115200,lines:[]}));
-function log(c,msg,k=t,tx=false){
- let el=c.el.querySelector('.logs'),bottom=el.scrollHeight-el.scrollTop-el.clientHeight<8,line=document.createElement('div'),time=document.createElement('time');
- time.textContent=new Date().toTimeString().slice(0,8);line.append(time);
- if(tx){let e=document.createElement('em');e.textContent='TX ';line.append(e)}
- line.append(msg);el.append(line);if(el.children.length>400)el.firstChild.remove();if(bottom)el.scrollTop=el.scrollHeight
+const channels=Array.from({length:4},(_,j)=>({j,on:null,metric:1,zoom:[0,1].map(()=>({span:120,end:null,drag:null})),history:new History(),summaryPlot:1,baud:115200}));
+function uartStatus(c,message=''){
+ const e=c.el.querySelector('.uart-status');
+ e.textContent=message;e.hidden=!message;
 }
+installTerminalStyle();
 function windowFor(c,i){
  const z=c.zoom[i];
  if(z.end!==null&&z.end-z.span<latest-DAY)z.end=null;
@@ -20,18 +28,18 @@ function windowFor(c,i){
 function setZoom(c,i,span,end=null){
  c.summaryPlot=i;let z=c.zoom[i];z.span=Math.max(4,Math.min(range*2,Math.round(span)));
  z.end=end===null||z.span===range*2?null:Math.min(t,Math.max(latest-DAY+z.span,end));
- z.drag=null;draw(c)
+ z.drag=null;redraw()
 }
 function adjust(c,i,factor){
  let z=c.zoom[i],n=Math.round(z.span*factor);
  setZoom(c,i,n,z.end===null?null:z.end+(n-z.span)/2)
 }
 function resetPeriod(n){
- range=n;for(let c of channels){c.zoom=[0,1].map(()=>({span:n*2,end:null,drag:null}));draw(c)}
+ range=n;for(let c of channels){c.zoom=[0,1].map(()=>({span:n*2,end:null,drag:null}))}redraw()
 }
 function switchMetric(c,m){
  c.metric=m;c.el.classList.toggle('current',m===2);c.el.querySelectorAll('.metric').forEach((b,j)=>b.setAttribute('aria-pressed',j+1===m));
- let a=c.el.querySelectorAll('canvas')[1];if(a)a.setAttribute('aria-label',m===1?'Interval average power history':'Current history');draw(c)
+ let a=c.el.querySelectorAll('section canvas')[1];if(a)a.setAttribute('aria-label',m===1?'Interval average power history':'Current history');redraw()
 }
 function attachPlot(c,a,i){
  let box=a.parentElement,ctrl=box.querySelector('.zoom'),x=e=>Math.min(1,Math.max(0,(e.clientX-a.getBoundingClientRect().left-45)/(a.clientWidth-51)));
@@ -46,10 +54,14 @@ function attachPlot(c,a,i){
  a.onpointerup=e=>{
  let z=c.zoom[i],d=z.drag;if(!d||e.pointerId!==d.id)return;
  let u=x(e),f=Math.abs(u-d.x);z.drag=null;
- if(f*(a.clientWidth-51)>6)setZoom(c,i,z.span*f,d.start+Math.max(u,d.x)*z.span);else draw(c)
+ if(f*(a.clientWidth-51)>6)setZoom(c,i,z.span*f,d.start+Math.max(u,d.x)*z.span);else redraw()
  };
- a.onpointercancel=()=>{c.zoom[i].drag=null;draw(c)};
+ a.onpointercancel=()=>{c.zoom[i].drag=null;redraw()};
  a.addEventListener('wheel',e=>{if(e.ctrlKey||e.metaKey||!e.deltaY)return;e.preventDefault();adjust(c,i,e.deltaY<0?.5:2)},{passive:false})
+}
+// Coverage uses half-second ticks. Truncate only the displayed time.
+function coverageDuration(ticks){
+ return ticks>0&&ticks<2?'<1s':duration(Math.floor(ticks/2)*2);
 }
 function duration(n){
  const seconds=Math.round(n*500)/1000;
@@ -57,6 +69,45 @@ function duration(n){
  const hours=Math.floor(seconds/3600),minutes=Math.floor(seconds/60)%60;
  const tail=Math.floor(seconds%60);
  return (hours?hours+'h':'')+(minutes?minutes+'m':'')+(tail?tail+'s':'')
+}
+// History stores current in mA. The graticule and axis labels use A.
+const sync=[true,true,true];
+for(const [m,id] of ['#syncV','#syncW','#syncA'].entries()){
+ const button=$(id);
+ button.onclick=()=>{
+   sync[m]=!sync[m];
+   button.setAttribute('aria-pressed',String(sync[m]));
+   redraw();
+ };
+}
+function limits(m,lo,hi){
+ // Use integer tenths. Keep exact grid hits inside the plot unless at full scale.
+ const unit=m===2?1000:1;
+ return {
+   lo:Math.max(0,Math.ceil(lo*10/unit)-1)*unit/10,
+   hi:Math.min([90,900,100][m],Math.floor(hi*10/unit)+1)*unit/10
+ };
+}
+function redraw(){
+ // Compute all ranges from the same complete snapshot before drawing any trace.
+ const shared=sync.map(()=>({lo:Infinity,hi:-Infinity}));
+ const plots=[];
+ for(const c of channels){
+   if(c.el.hidden)continue;
+   drawReadings(c);
+   c.el.querySelectorAll('section canvas').forEach((canvas,i)=>{
+     const width=canvas.clientWidth-51;
+     if(width<=0)return;
+     const m=i?c.metric:0,{start,end}=c.zoom[i].drag||windowFor(c,i);
+     const data=c.history.plot(m,start,end,width);
+     const bounds=sync[m]?shared[m]:{lo:Infinity,hi:-Infinity};
+     bounds.lo=Math.min(bounds.lo,data.lo);
+     bounds.hi=Math.max(bounds.hi,data.hi);
+     c.zoom[i].frame={data,bounds};
+     plots.push({canvas,c,i});
+   });
+ }
+ for(const {canvas,c,i} of plots)chart(canvas,c,i);
 }
 function chart(canvas,c,i){
  let w=canvas.clientWidth,h=canvas.clientHeight;if(!w)return;
@@ -69,20 +120,42 @@ function chart(canvas,c,i){
  ctrl.querySelector('.minus').disabled=z.span===range*2;ctrl.querySelector('.plus').disabled=z.span<=4;
  let r=devicePixelRatio;canvas.width=w*r;canvas.height=h*r;let a=canvas.getContext('2d');a.scale(r,r);
  if(w<=51)return;
- let {low,high,lo,hi,last,lastX,breaks}=c.history.plot(m,start,end,w-51);
- if(!Number.isFinite(lo))return;
- let pad=Math.max((hi-lo)*.25,m===2?.5:.005);
- lo=lo>=0?Math.max(0,lo-pad):lo-pad;hi+=pad;
- let color=['#85fff2','#ffdc76','#adff97'][m],Y=v=>8+(h-30)*(hi-v)/(hi-lo);
- a.font='10px monospace';a.fillStyle='#92b9c3';a.strokeStyle='#285056';a.beginPath();
- const L=45,R=w-6,T=8,B=h-22,cx=(L+R)/2,cy=(T+B)/2;
+ if(!z.frame)return;
+ const {data:{low,high,last,lastX,breaks},bounds}=z.frame;
+ if(!Number.isFinite(bounds.lo))return;
+ const {lo,hi}=limits(m,bounds.lo,bounds.hi);
+ const color=['#85fff2','#ffdc76','#adff97'][m],Y=v=>8+(h-30)*(hi-v)/(hi-lo);
+ const L=45,R=w-6,T=8,B=h-22;
+ a.font='10px monospace';a.textAlign='right';a.fillStyle='#bad5db';
+ a.strokeStyle='#285056';a.beginPath();
  for(let j=0;j<=10;j++){let x=L+(R-L)*j/10;a.moveTo(x,T);a.lineTo(x,B)}
- for(let j=0;j<=6;j++){let y=T+(B-T)*j/6;a.moveTo(L,y);a.lineTo(R,y)}
- a.stroke();a.beginPath();a.strokeStyle='#48747a';a.moveTo(L,cy);a.lineTo(R,cy);a.moveTo(cx,T);a.lineTo(cx,B);
- for(let j=1;j<50;j++){let x=L+(R-L)*j/50;a.moveTo(x,cy-2);a.lineTo(x,cy+2)}
- for(let j=1;j<30;j++){let y=T+(B-T)*j/30;a.moveTo(cx-2,y);a.lineTo(cx+2,y)}
- a.stroke();a.beginPath();
- for(let j=0;j<3;j++){let v=hi-(hi-lo)*j/2;a.fillText(v.toFixed(m===2?1:Math.max(Math.abs(lo),Math.abs(hi))>=10?2:3),0,Y(v)+3)}
+ a.stroke();
+ {
+   const unit=m===2?1000:1,suffix=[' V',' W',' A'][m];
+   const first=Math.round(lo*10/unit),lastTick=Math.round(hi*10/unit);
+   const spacing=(B-T)/(lastTick-first);
+   // Whole-number indices prevent cumulative floating point tick drift.
+   for(const major of [false,true]){
+     a.beginPath();
+     a.lineWidth=major?1:.6;
+     a.strokeStyle=major?'#59868e':spacing<2?'#214048':'#284c53';
+     for(let k=first;k<=lastTick;k++){
+       if((k%10===0)!==major)continue;
+       const y=Y(k*unit/10);
+       a.moveTo(L,y);a.lineTo(R,y);
+
+     }
+     a.stroke();
+   }
+   // Always label both bounds, even if the whole view lies between major lines.
+   const labelEvery=10*Math.max(1,Math.ceil(11/(10*spacing)));
+   for(let k=first;k<=lastTick;k++){
+     const edge=k===first||k===lastTick;
+     if(!edge && spacing<11 && (k%labelEvery!==0||Math.min(k-first,lastTick-k)*spacing<11))continue;
+     a.fillText(k/10+suffix,L-5,Y(k*unit/10)+3);
+   }
+ }
+ a.beginPath();
  for(let j=0;j<3;j++){a.textAlign=['left','center','right'][j];let lag=t-end+z.span*(1-j/2);a.fillText(lag?'−'+duration(lag):'now',L+(R-L)*j/2,h-5)}
  for(let x=0;x<low.length;x++){
    if(!Number.isFinite(low[x]))continue;
@@ -110,19 +183,24 @@ $('#save').onclick=()=>{
 };
 alias.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)$('#save').click()};
 
-function draw(c){
+function drawReadings(c){
  if(c.el.hidden)return;
- const h=c.history,tiles=c.el.querySelectorAll('b');
+ const h=c.history,tiles=c.el.querySelectorAll('section .row b');
  const fmt=(v,n)=>Number.isFinite(v)?v.toFixed(n):'—';
  const windows=c.zoom.map((z,i)=>z.drag||windowFor(c,i));
  const selected=windows[c.summaryPlot],{start,end}=selected;
  const stats=h.summary(start,end);
  const different=windows.some(w=>w.start!==start||w.end!==end);
  const label=different?['Voltage','Power','Current'][c.summaryPlot?c.metric:0]+' · ':'';
- const coverage=label+duration(stats.covered)+' / '+duration(end-start);
- const energy=c.el.querySelector('.energy');
- energy.textContent='Energy '+fmt(stats.wh,6)+' Wh · '+coverage;
- energy.title='Valid time / selected time for energy and both averages';
+ const coverage=label+coverageDuration(stats.covered)+'/'+coverageDuration(end-start);
+ const summary=c.el.querySelector('.period-summary');
+ summary.querySelector('.summary-current').textContent=fmt(stats.ma/1000,3)+'A';
+ summary.querySelector('.summary-power').textContent=fmt(stats.watts,3)+'W';
+ // Keep micro-Wh resolution, without unnecessary trailing zeroes.
+ const wh=Number.isFinite(stats.wh)?stats.wh.toFixed(6).replace(/\.?0+$/,''):'—';
+ summary.querySelector('.summary-total').textContent=wh+'Wh';
+ summary.querySelector('.summary-period').textContent=coverage;
+ summary.title='Average current, average power and total energy over the selected period. Valid time / selected time: '+coverage;
  for(let i=0;i<2;i++){
    const m=i?c.metric:0,w=windows[i];
    let k=h.index(w.end);
@@ -130,15 +208,12 @@ function draw(c){
    const value=k>=h.first&&h.time[k%h.capacity]>=w.start?h.series[m][k%h.capacity]:NaN;
    tiles[i].innerHTML=fmt(value,m===2?1:3)+' <small>'+['V','W','mA'][m]+'</small>';
  }
- tiles[2].innerHTML=fmt(stats.ma,1)+' <small>mA</small>';
- tiles[3].innerHTML=fmt(stats.watts,3)+' <small>W</small>';
- tiles[2].title=coverage+' · Estimated from current readings';
- tiles[3].title=coverage+' · From the PAC1944 power accumulator';
- c.el.querySelectorAll('canvas').forEach((a,i)=>chart(a,c,i))
+
 }
 function show(n){
  view=n;grid.classList.toggle('single',!!n);
- channels.forEach(c=>{c.el.hidden=!!n&&n!==c.j+1;c.el.style.display=c.el.hidden?'none':'';c.el.querySelector('.focus').title=(n?'Show all channels':'Expand')+' · '+(c.name||'CH '+(c.j+1));draw(c);let l=c.el.querySelector('.logs');l.scrollTop=l.scrollHeight});
+ channels.forEach(c=>{c.el.hidden=!!n&&n!==c.j+1;c.el.style.display=c.el.hidden?'none':'';c.el.querySelector('.focus').title=(n?'Show all channels':'Expand')+' · '+(c.name||'CH '+(c.j+1));c.terminal?.fit()});
+ redraw();
  $('#views').querySelectorAll('button').forEach((b,i)=>b.classList.toggle('active',n===i))
 }
 function updateRelay(c){
@@ -153,12 +228,14 @@ const connect=$('#connect'),notice=$('#notice');
 function report(text){notice.textContent=text;notice.hidden=!text}
 function controls(c){
  const off=!ready||c.pending;
- c.el.querySelectorAll('.relayKeys button,select,form input,form button').forEach(e=>e.disabled=off);
+ c.el.querySelectorAll('.relayKeys button,.baud').forEach(e=>e.disabled=off);
+ c.el.querySelector('.terminal-ending').disabled=!ready;
+ c.terminal?.setEnabled(ready);
  if(c.awaitingRelay) c.el.querySelectorAll('.relayKeys button').forEach(e=>e.disabled=true);
  updateRelay(c)
 }
 function showRate(c,rate){
- const sel=c.el.querySelector('select');
+ const sel=c.el.querySelector('.baud');
  if(rate && ![...sel.options].some(o=>o.value===String(rate)))sel.add(new Option(String(rate),String(rate)));
  sel.value=rate?String(rate):'';
  c.baud=rate
@@ -168,7 +245,7 @@ async function control(c,action){
  const client=device;
  c.pending=true;c.revision++;controls(c);
  try{await action(client)}
- catch(e){if(device===client)log(c,'Error: '+e.message)}
+ catch(e){if(device===client)uartStatus(c,'Error: '+e.message)}
  finally{if(device===client){c.revision++;c.pending=false;controls(c);showRate(c,c.baud)}}
 }
 function setRelay(c,on){
@@ -182,30 +259,26 @@ function setRelay(c,on){
 function wire(c){
  const el=c.el;
  c.revision=0;c.pending=false;c.awaitingRelay=false;
- el.querySelector('select').onchange=e=>{
+ c.txQueue=new TerminalTx((client,bytes)=>client.tx(c.j+1,bytes),msg=>uartStatus(c,msg));
+ c.txQueue.reset();
+ c.terminal=new UartTerminal(el.querySelector('.logs'),
+   bytes=>{if(ready&&device)c.txQueue.push(bytes)},msg=>uartStatus(c,msg));
+ el.querySelector('.baud').onchange=e=>{
    const rate=Number(e.target.value);showRate(c,c.baud);
    control(c,async client=>{
      const actual=await client.baud(c.j+1,rate);
-     if(client===device){showRate(c,actual);log(c,actual+' baud')}
+     if(client===device){showRate(c,actual);uartStatus(c)}
    })
  };
- el.querySelector('form').onsubmit=e=>{
-   e.preventDefault();const input=el.querySelector('input'),text=input.value;
-   if(!text)return;
-   const suffix=['','\n','\r','\r\n'][el.querySelector('.ending').selectedIndex];
-   control(c,async client=>{
-     await client.tx(c.j+1,text+suffix);
-     if(client===device){log(c,text,t,true);input.value=''}
-   })
- };
- el.querySelector('.clear').onclick=()=>{el.querySelector('.logs').replaceChildren();c.decoder=new TextDecoder()};
+ el.querySelector('.terminal-ending').onchange=e=>{c.terminal.ending=e.target.value};
+ el.querySelector('.clear').onclick=()=>{c.terminal.clear();c.terminal.focus()};
 }
 function resetSession(){
  t=latest=0;firstTime=undefined;ready=false;paused=false;
  for(const c of channels){
    c.history.clear();c.on=null;c.pending=false;c.awaitingRelay=false;c.uart_rx_dropped=0;
-   c.decoder=new TextDecoder();c.el.querySelector('.logs').replaceChildren();
-   showRate(c,0);controls(c);c.el.querySelector('.energy').textContent='Energy —';
+   c.terminal.reset();c.txQueue.reset(device);uartStatus(c);
+   showRate(c,0);controls(c);
  }
  resetPeriod(range);playback()
 }
@@ -218,7 +291,7 @@ async function tick(client){
   const rows=await client.poll();
   if(device!==client)return;
   // poll() validates the entire four-channel snapshot before resolving.
-  if(!ready)grid.hidden=false;
+  if(!ready){grid.hidden=false;channels.forEach(c=>c.terminal.fit());}
   const count=rows[0].sample_count;
   firstTime??=count;
   let next=Number(count-firstTime)/512;
@@ -239,48 +312,71 @@ async function tick(client){
     controls(c);
     if(!c.pending&&c.revision===revisions[c.j])showRate(c,row.baud);
     c.history.push(latest,row);
-    if(c.uart_rx_dropped!==row.uart_rx_dropped){log(c,'UART RX dropped total: '+row.uart_rx_dropped);c.uart_rx_dropped=row.uart_rx_dropped}
-    if(!paused)draw(c);
+    if(c.uart_rx_dropped!==row.uart_rx_dropped){uartStatus(c,row.uart_rx_dropped?'UART RX dropped total: '+row.uart_rx_dropped:'');c.uart_rx_dropped=row.uart_rx_dropped}
   }
-  if(!ready){ready=true;channels.forEach(controls);playback();report('')}
+  if(!paused)redraw();
+  if(!ready){
+    // Remember a board only after a complete protocol v3 response.
+    if(client.dev?.serialNumber){
+      preferred=client.dev.serialNumber;
+      try{localStorage.setItem(serialKey,preferred)}catch{}
+    }
+    ready=true;channels.forEach(controls);playback();report('');
+  }
  }catch(e){if(client===device)await disconnect(e.message)}
  finally{if(device===client)polling=false}
+}
+const serialKey='USBMaestro.serial';
+let preferred='',opening=false,manualStop=false,rescan=false;
+try{preferred=localStorage.getItem(serialKey)||''}catch{}
+function retryInsertion(){
+ if(rescan&&!opening&&!closing){
+   rescan=false;
+   if(!device&&!manualStop)void startConnection(true);
+ }
 }
 async function disconnect(reason=''){
  if(closing)return;
  closing=true;connect.disabled=true;clearInterval(timer);
  const client=device;
  device=null;polling=false;ready=false;paused=false;
- for(const c of channels){c.on=null;controls(c);showRate(c,0)}
+ for(const c of channels){c.on=null;c.txQueue.reset();controls(c);showRate(c,0)}
  playback();report(reason||'Disconnected. Reconnect to read the current device state.');
  try{await client?.close()}catch{}
 
- connect.textContent='Connect';connect.disabled=false;closing=false
+ connect.textContent='Connect';connect.disabled=false;closing=false;retryInsertion()
 }
-connect.onclick=async()=>{
- if(device)return disconnect();
+async function startConnection(automatic){
+ if(device||opening||closing)return;
  if(!demo&&!navigator.usb){report('WebUSB unavailable. Open this site on localhost in desktop Chrome.');return}
- connect.disabled=true;
+ opening=true;connect.disabled=true;
  try{
+   await terminalReady;
+   const candidate=automatic?await USBMaestro.authorized(preferred):null;
+   if(automatic&&!candidate)return;
    let client;
    client=device=demo?simulation():await USBMaestro.connect((ch,bytes)=>{
      if(!client||device!==client)return;
-     const c=channels[ch-1],text=c.decoder.decode(bytes,{stream:true});
-     if(text)log(c,text)
-   });
+     channels[ch-1].terminal.write(bytes)
+   },candidate);
    resetSession();report('Waiting for the first complete reply from all four channels…');
    connect.textContent='Disconnect';connect.disabled=false;
    client.task.then(()=>{if(client===device)disconnect(client.failure?.message||'USB device disconnected')});
    timer=setInterval(()=>tick(client),500);tick(client)
  }catch(e){await disconnect(e.name==='NotFoundError'?'No device selected.':e.message)}
+ finally{opening=false;connect.disabled=closing;retryInsertion()}
+}
+connect.onclick=()=>{
+ if(device){manualStop=true;return disconnect()}
+ manualStop=false;return startConnection(false)
 };
 for(let c of channels){
  c.history.clear();
  let el=c.el=document.createElement('article');grid.append(el);
  el.innerHTML='<div class="row head"><div class="name"><button class="focus"></button><button class="rename">'+icon('M4 16L16 4l4 4L8 20H4zM13 7l4 4')+'</button></div><div class="relayKeys" role="group" aria-label="Channel '+(c.j+1)+' relay"><button class="turnOn">ON</button><button class="turnOff">OFF</button></div></div>'+
  ['Voltage','Power'].map((m,i)=>'<section><div class="row">'+(i?'<div class="metrics"><button class="metric" aria-pressed="true" title="Average power between consecutive PAC1944 snapshots">Power</button><button class="metric" aria-pressed="false">Current</button></div>':'<span>Voltage</span>')+'<div class="zoom"><button class="minus" title="Zoom out">−</button><button class="reset" title="Reset plot to live period">1m</button><button class="plus" title="Zoom in">+</button></div><b></b></div><canvas title="Drag to inspect a time interval · Scroll to zoom · Double-click to reset" aria-label="'+m+' history"></canvas></section>').join('')+
- '<div class="averages"><div><span>Avg current</span><b></b></div><div><span>Avg power</span><b></b></div></div><div class="energy">Energy —</div><aside><div class="row uart"><div class="group">'+icon('M4 5l7 7-7 7m9 0h7')+'UART</div><div class="group"><select aria-label="Baud rate" title="Baud rate">'+[4800,9600,19200,38400,57600,115200,230400,460800,921600].map(n=>'<option '+(n===115200?'selected':'')+'>'+n+'</option>').join('')+'</select><button class="clear">'+icon('M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7')+'Clear</button></div></div><div class="logs"></div><form>❯<input placeholder="Send command…" aria-label="UART command" autocomplete="off"><select class="ending" aria-label="TX line ending"><option>None</option><option>LF</option><option>CR</option><option>CRLF</option></select><button title="Send">'+icon('M20 5v10H4m6-6-6 6 6 6')+'</button></form></aside>';
- el.querySelectorAll('canvas').forEach((a,i)=>attachPlot(c,a,i));el.querySelectorAll('.metric').forEach((b,i)=>b.onclick=()=>switchMetric(c,i+1));
+ '<div class="averages period-summary"><div class="summary-column"><span class="summary-label">Average</span><div class="summary-values"><div class="summary-reading summary-current">—A</div><div class="summary-reading summary-power">—W</div><div class="summary-period">0s/1m</div></div></div><div class="summary-column"><span class="summary-label">Total</span><div class="summary-reading summary-total">—Wh</div></div></div><aside><div class="row uart"><div class="group">'+icon('M4 5l7 7-7 7m9 0h7')+'UART</div><div class="group"><select class="baud" aria-label="Baud rate" title="Baud rate">'+[4800,9600,19200,38400,57600,115200,230400,460800,921600].map(n=>'<option '+(n===115200?'selected':'')+'>'+n+'</option>').join('')+'</select><select class="terminal-ending" aria-label="Enter key line ending" title="Enter sends CR, LF or CRLF"><option value="CR">CR</option><option value="LF">LF</option><option value="CRLF">CRLF</option></select><button class="clear">'+icon('M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7')+'Clear</button></div></div><div class="logs terminal-host" aria-label="Channel '+(c.j+1)+' UART terminal"></div><div class="uart-status" role="status" hidden></div></aside>';
+ el.querySelectorAll('section canvas').forEach((a,i)=>attachPlot(c,a,i));el.querySelectorAll('.metric').forEach((b,i)=>b.onclick=()=>switchMetric(c,i+1));
  el.querySelector('.rename').onclick=()=>rename(c);el.querySelector('.focus').onclick=()=>show(view?0:c.j+1);
  el.querySelector('.turnOn').onclick=()=>setRelay(c,true);
  el.querySelector('.turnOff').onclick=()=>setRelay(c,false);
@@ -289,9 +385,15 @@ for(let c of channels){
 for(let n=0;n<5;n++){let b=document.createElement('button');b.innerHTML=n?'CH '+n:'ALL';b.onclick=()=>show(n);$('#views').append(b)}
 for(let c of channels){let name='';try{name=localStorage.getItem('USBMaestro.name.'+c.j)??name}catch{} nameChannel(c,name)}
 for(let n of [10,60,300,900,3600,21600,43200,86400]){let b=document.createElement('button');b.textContent=duration(n*2);b.classList.toggle('active',range===n);b.onclick=()=>{resetPeriod(n);$('#ranges .active').classList.remove('active');b.classList.add('active')};$('#ranges').append(b)}
-function playback(){grid.hidden=!ready;$('#pause').innerHTML=paused?icon('M6 4l13 8-13 8z')+'Resume':icon('M8 5v14M16 5v14')+'Pause';$('.status').textContent=!ready?(device?'Waiting':'Offline'):paused?'Paused':'Live';$('.status').classList.toggle('paused',!ready||paused);$('#pause').disabled=!ready;$('#pause').title='Freeze plot updates. USB polling and UART logging continue.'}
-$('#pause').onclick=()=>{paused=!paused;playback();if(!paused){t=latest;channels.forEach(draw)}};
-playback();show(0);window.onresize=()=>channels.forEach(draw);
+function playback(){grid.hidden=!ready;$('#pause').innerHTML=paused?icon('M6 4l13 8-13 8z')+'Resume':icon('M8 5v14M16 5v14')+'Pause';$('.status').textContent=!ready?(device?'Waiting':'Offline'):paused?'Paused':'Live';$('.status').classList.toggle('paused',!ready||paused);$('#pause').disabled=!ready;$('#pause').title='Freeze plot updates. USB polling and UART terminals continue.'}
+$('#pause').onclick=()=>{paused=!paused;playback();if(!paused){t=latest;redraw()}};
+playback();show(0);window.onresize=()=>{redraw();channels.forEach(c=>c.terminal.fit())};
+connect.disabled=true;
+const terminalReady=loadTerminals().then(deps=>{
+ channels.forEach(c=>c.terminal.setup(deps));
+ if(!opening&&!closing)connect.disabled=false;
+});
+terminalReady.catch(e=>report('UART terminal unavailable: '+e.message+'. Check internet access, or install the local vendor files and use ?local-terminal.'));
 
 function simulation(){
  let tick=0;
@@ -300,8 +402,9 @@ function simulation(){
    task:new Promise(()=>{}),close(){},
    relay(ch,on){state[ch-1].on=on},
    baud(ch,rate){return state[ch-1].baud=rate},
-   tx(ch,text){log(channels[ch-1],'Echo '+text)},
+   tx(ch,bytes){const data=bytes.length===1&&bytes[0]===13?Uint8Array.of(13,10):bytes;channels[ch-1].terminal.write(data);return bytes.length},
    poll(){
+     if(tick===0)channels.forEach(c=>c.terminal.write(new TextEncoder().encode('\x1b[32mUSBMaestro demo\x1b[0m\r\nCH '+(c.j+1)+' ready\r\n> ')));
      const sample_count=BigInt(tick++)*512n;
      return state.map((s,j)=>{
        const volts=s.on?[5,3.3,1.8,8][j]+.015*Math.sin(tick+j):0;
@@ -314,3 +417,14 @@ function simulation(){
  }
 }
 if(demo){$('.demo').textContent='SIMULATION';connect.onclick()}
+
+else if(navigator.usb?.getDevices){
+ navigator.usb.addEventListener('connect',event=>{
+   if(manualStop||!USBMaestro.matches(event.device)||device)return;
+   rescan=true;retryInsertion();
+ });
+ navigator.usb.addEventListener('disconnect',event=>{
+   if(device?.dev===event.device)void disconnect('USBMaestro disconnected. Waiting for reconnection…');
+ });
+ void startConnection(true);
+}

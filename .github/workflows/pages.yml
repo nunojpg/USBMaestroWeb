@@ -1,0 +1,64 @@
+name: Deploy USBMaestro
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  deploy:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/configure-pages@v5
+
+      - name: Generate optional version module
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, subprocess
+
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True).strip()
+
+          sha = git('rev-parse', 'HEAD')
+          version = {
+              'commit': sha,
+              'tag': git('describe', '--tags', '--abbrev=0') if git('tag', '--merged', 'HEAD') else '',
+              'exact': bool(git('tag', '--points-at', 'HEAD')),
+              'commitTime': git('show', '-s', '--format=%cI', 'HEAD'),
+              'buildTime': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'url': f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/commit/{sha}",
+          }
+          root = pathlib.Path('docs')
+          (root / 'version.mjs').write_text('export const version = ' + json.dumps(version) + ';\n')
+          index = root / 'index.html'
+          marker = 'data-build=""'
+          page = index.read_text()
+          if page.count(marker) != 1:
+              raise RuntimeError('Expected one version footer in docs/index.html')
+          index.write_text(page.replace(marker, f'data-build="{sha}"'))
+          PY
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: docs
+
+      - uses: actions/deploy-pages@v5
+        id: deployment
